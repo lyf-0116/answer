@@ -58,6 +58,8 @@ type NotificationContent struct {
 	UserInfo           *UserBasicInfo `json:"user_info,omitempty"`
 	ObjectInfo         ObjectInfo     `json:"object_info"`
 	Rank               int            `json:"rank"`
+	Count              int            `json:"count"`
+	NotificationCount  int            `json:"notification_count"`
 	NotificationAction string         `json:"notification_action,omitempty"`
 	Type               int            `json:"-"` //	1 inbox 2 achievement
 	IsRead             bool           `json:"is_read"`

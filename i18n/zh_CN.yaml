@@ -864,6 +864,7 @@ ui:
     all_read: 全部标记为已读
     show_more: 显示更多
     someone: 有人
+    and_more: "还有 {{count}} 条"
     inbox_type:
       all: 全部
       posts: 帖子

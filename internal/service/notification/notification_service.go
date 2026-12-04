@@ -177,6 +177,9 @@ func (ns *NotificationService) ClearUnRead(ctx context.Context, userID string, n
 		if err != nil {
 			return err
 		}
+		if err := ns.notificationCommon.DeleteRedDot(ctx, userID, botType); err != nil {
+			log.Errorf("delete red dot failed: %v", err)
+		}
 	}
 	return nil
 }
@@ -190,11 +193,10 @@ func (ns *NotificationService) ClearIDUnRead(ctx context.Context, userID string,
 	if !exist || notificationInfo.UserID != userID {
 		return nil
 	}
-	if notificationInfo.IsRead == schema.NotificationNotRead {
-		err := ns.notificationRepo.ClearIDUnRead(ctx, userID, id)
-		if err != nil {
-			return err
-		}
+
+	affected, err := ns.notificationRepo.ClearIDUnRead(ctx, userID, id)
+	if err != nil {
+		return err
 	}
 
 	err = ns.notificationCommon.RemoveBadgeAwardAlertCache(ctx, userID, id)
@@ -202,7 +204,24 @@ func (ns *NotificationService) ClearIDUnRead(ctx context.Context, userID string,
 		log.Errorf("remove badge award alert cache failed: %v", err)
 	}
 
-	_ = ns.notificationCommon.DecreaseRedDot(ctx, userID, notificationInfo.Type)
+	if affected == 0 {
+		return nil
+	}
+
+	if latest, exist, err := ns.notificationRepo.GetById(ctx, id); err == nil && exist {
+		notificationInfo = latest
+	}
+	notificationContent := &schema.NotificationContent{}
+	count := 1
+	if err := json.Unmarshal([]byte(notificationInfo.Content), notificationContent); err == nil {
+		count = notficationcommon.NotificationContentCount(notificationContent)
+	}
+
+	ns.notificationCommon.RemoveNotificationBucket(ctx, userID,
+		notificationContent.ObjectInfo.ObjectMap["question"], notificationContent.NotificationAction, notificationInfo.ID)
+	ns.notificationCommon.RemoveNotificationEmailWindow(ctx, userID,
+		notificationContent.ObjectInfo.ObjectMap["question"], notificationContent.NotificationAction)
+	_ = ns.notificationCommon.DecreaseRedDotBy(ctx, userID, notificationInfo.Type, int64(count))
 	return nil
 }
 
@@ -255,6 +274,9 @@ func (ns *NotificationService) formatNotificationPage(ctx context.Context, notif
 			}{BadgeName: badgeName})
 			item.UserInfo = nil
 		}
+		count := notficationcommon.NotificationContentCount(item)
+		item.Count = count
+		item.NotificationCount = count
 
 		item.ID = notificationInfo.ID
 		item.NotificationAction = translator.Tr(lang, item.NotificationAction)

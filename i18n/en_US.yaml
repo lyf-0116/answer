@@ -877,6 +877,7 @@ ui:
     all_read: Mark all as read
     show_more: Show more
     someone: Someone
+    and_more: "and {{count}} more"
     inbox_type:
       all: All
       posts: Posts

@@ -21,10 +21,12 @@ package notification
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/apache/answer/internal/base/constant"
 	"github.com/apache/answer/internal/schema"
+	"github.com/apache/answer/pkg/uid"
 	"github.com/segmentfault/pacman/i18n"
 	"github.com/segmentfault/pacman/log"
 )
@@ -46,10 +48,35 @@ func (ns *ExternalNotificationService) handleNewAnswerNotification(ctx context.C
 			continue
 		}
 		if channel.Key == constant.EmailChannel {
+			if !ns.reserveNewAnswerEmailWindow(ctx, msg.ReceiverUserID, msg.NewAnswerTemplateRawData.QuestionID) {
+				continue
+			}
 			ns.sendNewAnswerNotificationEmail(ctx, msg.ReceiverUserID, msg.ReceiverEmail, msg.ReceiverLang, msg.NewAnswerTemplateRawData)
 		}
 	}
 	return nil
+}
+
+func (ns *ExternalNotificationService) reserveNewAnswerEmailWindow(ctx context.Context, userID,
+	questionID string) bool {
+	if ns.data == nil || ns.data.Cache == nil {
+		return true
+	}
+	key := fmt.Sprintf(constant.NotificationAggregateEmailCacheKey, userID, uid.DeShortID(questionID),
+		constant.NotificationAnswerTheQuestion)
+	_, exist, err := ns.data.Cache.GetString(ctx, key)
+	if err != nil {
+		log.Errorf("get new answer email window failed: %v", err)
+		return true
+	}
+	if exist {
+		return false
+	}
+	if err := ns.data.Cache.SetString(ctx, key, "1", constant.NotificationAggregateCacheTime); err != nil {
+		log.Errorf("set new answer email window failed: %v", err)
+		return true
+	}
+	return true
 }
 
 func (ns *ExternalNotificationService) sendNewAnswerNotificationEmail(ctx context.Context,

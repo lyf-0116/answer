@@ -59,7 +59,7 @@ func (nr *notificationRepo) UpdateNotificationContent(ctx context.Context, notif
 	now := time.Now()
 	notification.UpdatedAt = now
 	notification.ObjectID = uid.DeShortID(notification.ObjectID)
-	_, err = nr.data.DB.Context(ctx).Where("id =?", notification.ID).Cols("content", "updated_at").Update(notification)
+	_, err = nr.data.DB.Context(ctx).Where("id =?", notification.ID).Cols("content", "object_id", "updated_at").Update(notification)
 	if err != nil {
 		return errors.InternalServer(reason.DatabaseError).WithError(err).WithStack()
 	}
@@ -76,12 +76,20 @@ func (nr *notificationRepo) ClearUnRead(ctx context.Context, userID string, noti
 	return
 }
 
-func (nr *notificationRepo) ClearIDUnRead(ctx context.Context, userID string, id string) (err error) {
+// ClearIDUnRead marks a notification as read only when it is still unread and returns the
+// number of changed rows.
+func (nr *notificationRepo) ClearIDUnRead(ctx context.Context, userID string, id string) (
+	affected int64, err error) {
 	info := &entity.Notification{}
 	info.IsRead = schema.NotificationRead
-	_, err = nr.data.DB.Context(ctx).Where("user_id = ?", userID).And("id = ?", id).Cols("is_read").Update(info)
+	affected, err = nr.data.DB.Context(ctx).
+		Where("user_id = ?", userID).
+		And("id = ?", id).
+		And("is_read = ?", schema.NotificationNotRead).
+		Cols("is_read").
+		Update(info)
 	if err != nil {
-		return errors.InternalServer(reason.DatabaseError).WithError(err).WithStack()
+		err = errors.InternalServer(reason.DatabaseError).WithError(err).WithStack()
 	}
 	return
 }
@@ -104,6 +112,23 @@ func (nr *notificationRepo) GetByUserIdObjectIdTypeId(ctx context.Context, userI
 		return info, false, err
 	}
 	return info, exist, nil
+}
+
+// GetUnreadByUserAndType returns unread notifications for a user and notification type.
+func (nr *notificationRepo) GetUnreadByUserAndType(ctx context.Context, userID string,
+	notificationType int) (notificationList []*entity.Notification, err error) {
+	notificationList = make([]*entity.Notification, 0)
+	err = nr.data.DB.Context(ctx).
+		Where("user_id = ?", userID).
+		And("type = ?", notificationType).
+		And("is_read = ?", schema.NotificationNotRead).
+		And("status = ?", schema.NotificationStatusNormal).
+		Desc("updated_at").
+		Find(&notificationList)
+	if err != nil {
+		err = errors.InternalServer(reason.DatabaseError).WithError(err).WithStack()
+	}
+	return
 }
 
 func (nr *notificationRepo) GetNotificationPage(ctx context.Context, searchCond *schema.NotificationSearch) (

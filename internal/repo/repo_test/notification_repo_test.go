@@ -47,13 +47,18 @@ func Test_notificationRepo_ClearIDUnRead(t *testing.T) {
 	err := notificationRepo.AddNotification(context.TODO(), ent)
 	require.NoError(t, err)
 
-	err = notificationRepo.ClearIDUnRead(context.TODO(), ent.UserID, ent.ID)
+	affected, err := notificationRepo.ClearIDUnRead(context.TODO(), ent.UserID, ent.ID)
 	require.NoError(t, err)
+	assert.Equal(t, int64(1), affected)
 
 	got, exists, err := notificationRepo.GetById(context.TODO(), ent.ID)
 	require.NoError(t, err)
 	assert.True(t, exists)
 	assert.Equal(t, schema.NotificationRead, got.IsRead)
+
+	affected, err = notificationRepo.ClearIDUnRead(context.TODO(), ent.UserID, ent.ID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), affected)
 }
 
 func Test_notificationRepo_ClearUnRead(t *testing.T) {
@@ -114,6 +119,7 @@ func Test_notificationRepo_UpdateNotificationContent(t *testing.T) {
 	require.NoError(t, err)
 
 	ent.Content = "test"
+	ent.ObjectID = "2"
 	err = notificationRepo.UpdateNotificationContent(context.TODO(), ent)
 	require.NoError(t, err)
 
@@ -121,4 +127,5 @@ func Test_notificationRepo_UpdateNotificationContent(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, exists)
 	assert.Equal(t, got.Content, ent.Content)
+	assert.Equal(t, got.ObjectID, ent.ObjectID)
 }

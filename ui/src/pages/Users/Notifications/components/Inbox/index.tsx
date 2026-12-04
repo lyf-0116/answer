@@ -73,6 +73,11 @@ const Inbox = ({ data, handleReadNotification }) => {
               <Link to={url} onClick={() => handleReadNotification(item.id)}>
                 {item.object_info.title}
               </Link>
+              {item.count > 1 && (
+                <span className="text-secondary small ms-1">
+                  {t('and_more', { count: item.count - 1 })}
+                </span>
+              )}
             </div>
             <div className="text-secondary small">
               <FormatTime time={item.update_time} />

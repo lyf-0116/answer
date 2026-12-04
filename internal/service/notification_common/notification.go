@@ -50,13 +50,17 @@ type NotificationRepo interface {
 	AddNotification(ctx context.Context, notification *entity.Notification) (err error)
 	GetNotificationPage(ctx context.Context, search *schema.NotificationSearch) ([]*entity.Notification, int64, error)
 	ClearUnRead(ctx context.Context, userID string, notificationType int) (err error)
-	ClearIDUnRead(ctx context.Context, userID string, id string) (err error)
+	ClearIDUnRead(ctx context.Context, userID string, id string) (affected int64, err error)
 	GetByUserIdObjectIdTypeId(ctx context.Context, userID, objectID string, notificationType int) (*entity.Notification, bool, error)
 	UpdateNotificationContent(ctx context.Context, notification *entity.Notification) (err error)
 	GetById(ctx context.Context, id string) (*entity.Notification, bool, error)
 	CountNotificationByUser(ctx context.Context, cond *entity.Notification) (int64, error)
 	DeleteNotification(ctx context.Context, userID string) (err error)
 	DeleteUserNotificationConfig(ctx context.Context, userID string) (err error)
+}
+
+type unreadNotificationRepo interface {
+	GetUnreadByUserAndType(ctx context.Context, userID string, notificationType int) ([]*entity.Notification, error)
 }
 
 type NotificationCommon struct {
@@ -190,15 +194,51 @@ func (ns *NotificationCommon) AddNotification(ctx context.Context, msg *schema.N
 		return fmt.Errorf("user not exist: %s", req.TriggerUserID)
 	}
 	req.UserInfo = userBasicInfo
-	content, _ := json.Marshal(req)
 	_, ok := constant.NotificationMsgTypeMapping[req.NotificationAction]
 	if ok {
 		info.MsgType = constant.NotificationMsgTypeMapping[req.NotificationAction]
 	}
+
+	if msg.Type == schema.NotificationTypeInbox && questionID != "" {
+		bucket, exist := ns.getNotificationBucket(ctx, req.ReceiverUserID, questionID, req.NotificationAction)
+		if exist {
+			bucketContent := &schema.NotificationContent{}
+			if err := json.Unmarshal([]byte(bucket.Content), bucketContent); err != nil {
+				log.Errorf("unmarshal notification bucket content failed: %v", err)
+			} else {
+				count := notificationContentCount(bucketContent) + 1
+				req.Count = count
+				req.NotificationCount = count
+				content, _ := json.Marshal(req)
+				bucket.Content = string(content)
+				bucket.ObjectID = req.ObjectInfo.ObjectID
+				bucket.MsgType = info.MsgType
+				if err := ns.notificationRepo.UpdateNotificationContent(ctx, bucket); err != nil {
+					return fmt.Errorf("update notification bucket error: %w", err)
+				}
+				ns.setNotificationBucket(ctx, req.ReceiverUserID, questionID, req.NotificationAction, bucket.ID)
+				if err := ns.addRedDot(ctx, bucket.UserID, msg.Type); err != nil {
+					log.Error("addRedDot Error", err.Error())
+				}
+				go ns.SendNotificationToAllFollower(ctx, msg, questionID)
+				if msg.Type == schema.NotificationTypeInbox {
+					ns.syncNotificationToPlugin(ctx, objInfo, msg)
+				}
+				return nil
+			}
+		}
+	}
+
+	req.Count = 1
+	req.NotificationCount = 1
+	content, _ := json.Marshal(req)
 	info.Content = string(content)
 	err = ns.notificationRepo.AddNotification(ctx, info)
 	if err != nil {
 		return fmt.Errorf("add notification error: %w", err)
+	}
+	if msg.Type == schema.NotificationTypeInbox {
+		ns.setNotificationBucket(ctx, req.ReceiverUserID, questionID, req.NotificationAction, info.ID)
 	}
 	err = ns.addRedDot(ctx, info.UserID, msg.Type)
 	if err != nil {
@@ -217,6 +257,147 @@ func (ns *NotificationCommon) AddNotification(ctx context.Context, msg *schema.N
 		ns.syncNotificationToPlugin(ctx, objInfo, msg)
 	}
 	return nil
+}
+
+func notificationContentCount(content *schema.NotificationContent) int {
+	if content.Count > 0 {
+		return content.Count
+	}
+	if content.NotificationCount > 0 {
+		return content.NotificationCount
+	}
+	return 1
+}
+
+// NotificationContentCount returns the number of notifications represented by a content record.
+func NotificationContentCount(content *schema.NotificationContent) int {
+	return notificationContentCount(content)
+}
+
+func (ns *NotificationCommon) getNotificationBucket(ctx context.Context, userID, questionID,
+	notificationAction string) (*entity.Notification, bool) {
+	if ns.data == nil || ns.data.Cache == nil {
+		return nil, false
+	}
+	key := fmt.Sprintf(constant.NotificationAggregateCacheKey, userID, uid.DeShortID(questionID), notificationAction)
+	notificationID, exist, err := ns.data.Cache.GetString(ctx, key)
+	if err != nil {
+		log.Errorf("get notification bucket pointer failed: %v", err)
+	} else if exist {
+		notificationInfo, found, err := ns.notificationRepo.GetById(ctx, notificationID)
+		if err != nil {
+			log.Errorf("get notification bucket by id failed: %v", err)
+		} else if found && ns.notificationMatchesBucket(notificationInfo, userID, questionID, notificationAction) {
+			return notificationInfo, true
+		}
+		_ = ns.data.Cache.Del(ctx, key)
+	}
+
+	notificationInfo := ns.findUnreadNotificationBucket(ctx, userID, questionID, notificationAction)
+	if notificationInfo == nil {
+		return nil, false
+	}
+	ns.setNotificationBucket(ctx, userID, questionID, notificationAction, notificationInfo.ID)
+	return notificationInfo, true
+}
+
+func (ns *NotificationCommon) findUnreadNotificationBucket(ctx context.Context, userID, questionID,
+	notificationAction string) *entity.Notification {
+	if repo, ok := ns.notificationRepo.(unreadNotificationRepo); ok {
+		notificationList, err := repo.GetUnreadByUserAndType(ctx, userID, schema.NotificationTypeInbox)
+		if err != nil {
+			log.Errorf("get unread notifications failed: %v", err)
+		} else {
+			for _, notificationInfo := range notificationList {
+				if ns.notificationMatchesBucket(notificationInfo, userID, questionID, notificationAction) {
+					return notificationInfo
+				}
+			}
+			return nil
+		}
+	}
+
+	const pageSize = 1000
+	for page := 1; ; page++ {
+		notificationList, total, err := ns.notificationRepo.GetNotificationPage(ctx, &schema.NotificationSearch{
+			UserID:   userID,
+			Type:     schema.NotificationTypeInbox,
+			Page:     page,
+			PageSize: pageSize,
+		})
+		if err != nil {
+			log.Errorf("get notifications for bucket fallback failed: %v", err)
+			return nil
+		}
+		for _, notificationInfo := range notificationList {
+			if ns.notificationMatchesBucket(notificationInfo, userID, questionID, notificationAction) {
+				return notificationInfo
+			}
+		}
+		if len(notificationList) == 0 || int64(page*pageSize) >= total {
+			return nil
+		}
+	}
+}
+
+func (ns *NotificationCommon) notificationMatchesBucket(notificationInfo *entity.Notification, userID,
+	questionID, notificationAction string) bool {
+	if notificationInfo == nil || notificationInfo.UserID != userID ||
+		notificationInfo.Type != schema.NotificationTypeInbox ||
+		notificationInfo.IsRead != schema.NotificationNotRead ||
+		notificationInfo.Status != schema.NotificationStatusNormal {
+		return false
+	}
+	content := &schema.NotificationContent{}
+	if err := json.Unmarshal([]byte(notificationInfo.Content), content); err != nil {
+		return false
+	}
+	return content.NotificationAction == notificationAction &&
+		uid.DeShortID(content.ObjectInfo.ObjectMap["question"]) == uid.DeShortID(questionID)
+}
+
+func (ns *NotificationCommon) setNotificationBucket(ctx context.Context, userID, questionID,
+	notificationAction, notificationID string) {
+	if ns.data == nil || ns.data.Cache == nil || questionID == "" || notificationAction == "" {
+		return
+	}
+	key := fmt.Sprintf(constant.NotificationAggregateCacheKey, userID, uid.DeShortID(questionID), notificationAction)
+	if err := ns.data.Cache.SetString(ctx, key, notificationID, constant.NotificationAggregateCacheTime); err != nil {
+		log.Errorf("set notification bucket pointer failed: %v", err)
+	}
+}
+
+// RemoveNotificationBucket removes the bucket pointer only when it still points at notificationID.
+func (ns *NotificationCommon) RemoveNotificationBucket(ctx context.Context, userID, questionID,
+	notificationAction, notificationID string) {
+	if ns.data == nil || ns.data.Cache == nil || questionID == "" || notificationAction == "" {
+		return
+	}
+	key := fmt.Sprintf(constant.NotificationAggregateCacheKey, userID, uid.DeShortID(questionID), notificationAction)
+	currentID, exist, err := ns.data.Cache.GetString(ctx, key)
+	if err != nil {
+		log.Errorf("get notification bucket pointer failed: %v", err)
+		return
+	}
+	if !exist || currentID != notificationID {
+		return
+	}
+	if err := ns.data.Cache.Del(ctx, key); err != nil {
+		log.Errorf("delete notification bucket pointer failed: %v", err)
+	}
+}
+
+// RemoveNotificationEmailWindow closes the email window shared with the inbox bucket.
+func (ns *NotificationCommon) RemoveNotificationEmailWindow(ctx context.Context, userID, questionID,
+	notificationAction string) {
+	if ns.data == nil || ns.data.Cache == nil || questionID == "" || notificationAction == "" {
+		return
+	}
+	key := fmt.Sprintf(constant.NotificationAggregateEmailCacheKey, userID, uid.DeShortID(questionID),
+		notificationAction)
+	if err := ns.data.Cache.Del(ctx, key); err != nil {
+		log.Errorf("delete notification email window failed: %v", err)
+	}
 }
 
 func (ns *NotificationCommon) addRedDot(ctx context.Context, userID string, noticeType int) error {
@@ -244,11 +425,19 @@ func (ns *NotificationCommon) addRedDot(ctx context.Context, userID string, noti
 }
 
 func (ns *NotificationCommon) DecreaseRedDot(ctx context.Context, userID string, notificationType int) error {
+	return ns.DecreaseRedDotBy(ctx, userID, notificationType, 1)
+}
+
+func (ns *NotificationCommon) DecreaseRedDotBy(ctx context.Context, userID string, notificationType int,
+	amount int64) error {
 	var key string
 	if notificationType == schema.NotificationTypeInbox {
 		key = fmt.Sprintf(constant.RedDotCacheKey, constant.NotificationTypeInbox, userID)
 	} else {
 		key = fmt.Sprintf(constant.RedDotCacheKey, constant.NotificationTypeAchievement, userID)
+	}
+	if amount <= 0 {
+		amount = 1
 	}
 	_, exist, err := ns.data.Cache.GetInt64(ctx, key)
 	if err != nil {
@@ -257,7 +446,7 @@ func (ns *NotificationCommon) DecreaseRedDot(ctx context.Context, userID string,
 	if !exist {
 		return nil
 	}
-	res, err := ns.data.Cache.Decrease(ctx, key, 1)
+	res, err := ns.data.Cache.Decrease(ctx, key, amount)
 	if err != nil {
 		return errors.InternalServer(reason.UnknownError).WithError(err).WithStack()
 	}

@@ -55,4 +55,7 @@ const (
 	RateLimitCacheTime                         = 5 * time.Minute
 	RedDotCacheKey                             = "answer:red-dot:%s:%s"
 	RedDotCacheTime                            = 30 * 24 * time.Hour
+	NotificationAggregateCacheKey              = "answer:notification:aggregate:%s:%s:%s"
+	NotificationAggregateEmailCacheKey         = "answer:notification:aggregate-email:%s:%s:%s"
+	NotificationAggregateCacheTime             = time.Hour
 )
