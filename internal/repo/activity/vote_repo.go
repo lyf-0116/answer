@@ -244,8 +244,21 @@ func (vr *VoteRepo) setActivityRankToZeroIfUserReachLimit(ctx context.Context, s
 			continue
 		}
 		if activity.Rank > 0 {
-			// check if reach max daily rank
-			reach, err := vr.userRankRepo.CheckReachLimit(ctx, session, activity.ActivityUserID, maxDailyRank)
+			// A booking that revives a cancelled row keeps the row's
+			// original occurrence day; the cap must be evaluated against
+			// that day rather than today. New bookings are attributed today.
+			limitDay := time.Now()
+			existing, findErr := vr.findExistingActivityRow(session, op.ObjectID, activity)
+			if findErr != nil {
+				log.Error(findErr)
+				return findErr
+			}
+			if existing != nil && existing.Cancelled == entity.ActivityCancelled {
+				limitDay = existing.CreatedAt
+			}
+			// check if reach max daily rank on the attribution day
+			reach, err := vr.userRankRepo.CheckReachLimitOnDay(ctx, session,
+				activity.ActivityUserID, maxDailyRank, limitDay)
 			if err != nil {
 				log.Error(err)
 				return err
@@ -263,6 +276,28 @@ func (vr *VoteRepo) setActivityRankToZeroIfUserReachLimit(ctx context.Context, s
 		}
 	}
 	return nil
+}
+
+// findExistingActivityRow loads the current ledger row for one vote activity
+// using the same identity key as saveActivitiesAvailable. Unlike the
+// existence check in the save path it also returns cancelled rows, which is
+// required to attribute a re-booked vote to its original day.
+func (vr *VoteRepo) findExistingActivityRow(session *xorm.Session, objectID string,
+	activity *schema.VoteActivity) (*entity.Activity, error) {
+	existingActivity := &entity.Activity{}
+	exist, err := session.
+		Where(builder.Eq{"object_id": objectID}).
+		And(builder.Eq{"user_id": activity.ActivityUserID}).
+		And(builder.Eq{"trigger_user_id": activity.TriggerUserID}).
+		And(builder.Eq{"activity_type": activity.ActivityType}).
+		Get(existingActivity)
+	if err != nil {
+		return nil, err
+	}
+	if !exist {
+		return nil, nil
+	}
+	return existingActivity, nil
 }
 
 func (vr *VoteRepo) changeUserRank(ctx context.Context, session *xorm.Session,

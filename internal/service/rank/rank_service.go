@@ -21,6 +21,7 @@ package rank
 
 import (
 	"context"
+	"time"
 
 	"github.com/apache/answer/internal/base/constant"
 	"github.com/apache/answer/internal/base/handler"
@@ -50,6 +51,7 @@ const (
 type UserRankRepo interface {
 	GetMaxDailyRank(ctx context.Context) (maxDailyRank int, err error)
 	CheckReachLimit(ctx context.Context, session *xorm.Session, userID string, maxDailyRank int) (reach bool, err error)
+	CheckReachLimitOnDay(ctx context.Context, session *xorm.Session, userID string, maxDailyRank int, day time.Time) (reach bool, err error)
 	ChangeUserRank(ctx context.Context, session *xorm.Session,
 		userID string, userCurrentScore, deltaRank int) (err error)
 	TriggerUserRank(ctx context.Context, session *xorm.Session, userId string, rank int, activityType int) (isReachStandard bool, err error)

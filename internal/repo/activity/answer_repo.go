@@ -66,11 +66,20 @@ func NewAnswerActivityRepo(
 
 func (ar *AnswerActivityRepo) SaveAcceptAnswerActivity(ctx context.Context, op *schema.AcceptAnswerOperationInfo) (
 	err error) {
+	maxDailyRank, err := ar.userRankRepo.GetMaxDailyRank(ctx)
+	if err != nil {
+		return err
+	}
 	// save activity
 	_, err = ar.data.DB.Transaction(func(session *xorm.Session) (result any, err error) {
 		session = session.Context(ctx)
 
 		userInfoMapping, err := ar.acquireUserInfo(session, op.GetUserIDs())
+		if err != nil {
+			return nil, err
+		}
+
+		err = ar.setActivityRankToZeroIfUserReachLimit(ctx, session, op, userInfoMapping, maxDailyRank)
 		if err != nil {
 			return nil, err
 		}
@@ -155,6 +164,60 @@ func (ar *AnswerActivityRepo) acquireUserInfo(session *xorm.Session, userIDs []s
 		users[u.ID] = u
 	}
 	return users, nil
+}
+
+// setActivityRankToZeroIfUserReachLimit applies the same daily cap as the
+// vote path to every accept-answer earning activity. A re-booked cancelled
+// row is judged against its original occurrence day. Once the cap is reached
+// the activity rank is zeroed, so saveActivitiesAvailable persists a
+// zero-rank history row and changeUserRank adds no reputation.
+func (ar *AnswerActivityRepo) setActivityRankToZeroIfUserReachLimit(ctx context.Context, session *xorm.Session,
+	op *schema.AcceptAnswerOperationInfo, userInfoMapping map[string]*entity.User, maxDailyRank int) (err error) {
+	for _, activity := range op.Activities {
+		if userInfoMapping[activity.ActivityUserID] == nil || activity.Rank <= 0 {
+			continue
+		}
+		limitDay := time.Now()
+		existing, findErr := ar.findExistingAcceptActivityRow(session, op.AnswerObjectID, activity)
+		if findErr != nil {
+			log.Error(findErr)
+			return findErr
+		}
+		if existing != nil && existing.Cancelled == entity.ActivityCancelled {
+			limitDay = existing.CreatedAt
+		}
+		reach, err := ar.userRankRepo.CheckReachLimitOnDay(ctx, session,
+			activity.ActivityUserID, maxDailyRank, limitDay)
+		if err != nil {
+			log.Error(err)
+			return err
+		}
+		if reach {
+			activity.Rank = 0
+		}
+	}
+	return nil
+}
+
+// findExistingAcceptActivityRow loads the current ledger row for one accept
+// activity using the same identity key as saveActivitiesAvailable, including
+// cancelled rows.
+func (ar *AnswerActivityRepo) findExistingAcceptActivityRow(session *xorm.Session, objectID string,
+	activity *schema.AcceptAnswerActivity) (*entity.Activity, error) {
+	existingActivity := &entity.Activity{}
+	exist, err := session.
+		Where(builder.Eq{"object_id": objectID}).
+		And(builder.Eq{"user_id": activity.ActivityUserID}).
+		And(builder.Eq{"trigger_user_id": activity.TriggerUserID}).
+		And(builder.Eq{"activity_type": activity.ActivityType}).
+		Get(existingActivity)
+	if err != nil {
+		return nil, err
+	}
+	if !exist {
+		return nil, nil
+	}
+	return existingActivity, nil
 }
 
 // saveActivitiesAvailable save activities

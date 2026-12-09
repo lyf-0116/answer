@@ -21,6 +21,7 @@ package rank
 
 import (
 	"context"
+	"time"
 
 	"github.com/apache/answer/internal/base/data"
 	"github.com/apache/answer/internal/base/pager"
@@ -28,8 +29,8 @@ import (
 	"github.com/apache/answer/internal/entity"
 	"github.com/apache/answer/internal/service/config"
 	"github.com/apache/answer/internal/service/rank"
+	"github.com/apache/answer/internal/service/rank/ledger"
 	"github.com/apache/answer/plugin"
-	"github.com/jinzhu/now"
 	"github.com/segmentfault/pacman/errors"
 	"github.com/segmentfault/pacman/log"
 	"xorm.io/builder"
@@ -58,26 +59,54 @@ func (ur *UserRankRepo) GetMaxDailyRank(ctx context.Context) (maxDailyRank int, 
 	return maxDailyRank, nil
 }
 
-func (ur *UserRankRepo) CheckReachLimit(ctx context.Context, session *xorm.Session,
-	userID string, maxDailyRank int) (
-	reach bool, err error) {
-	session.Where(builder.Eq{"user_id": userID})
-	session.Where(builder.Eq{"cancelled": 0})
-	session.Where(builder.Between{
-		Col:     "updated_at",
-		LessVal: now.BeginningOfDay(),
-		MoreVal: now.EndOfDay(),
-	})
+// dailyRankSum sums the effective rank of active activity entries attributed
+// to the local day containing day. The quota day is the entry's ORIGINAL
+// event time (activity.created_at), not its last booking time
+// (activity.updated_at): cancelling and re-booking an old entry keeps it on
+// its original day so cancellation restores exactly that day's quota.
+//
+// The aggregation runs on the caller's transaction session so it shares the
+// transaction and stays safe on single-connection SQLite deployments. xorm
+// resets the session statement after the sum query.
+func (ur *UserRankRepo) dailyRankSum(ctx context.Context, session *xorm.Session,
+	userID string, day time.Time) (int, error) {
+	// Day boundaries follow the process local calendar, matching the legacy
+	// beginning/end-of-day window used by the rank limit.
+	day = day.In(time.Local)
+	start, end := ledger.DayRange(day)
+	cond := builder.And(
+		builder.Eq{"user_id": userID},
+		builder.Eq{"cancelled": entity.ActivityAvailable},
+		builder.Between{Col: "created_at", LessVal: start, MoreVal: end},
+	)
 
-	earned, err := session.SumInt(&entity.Activity{}, "`rank`")
+	earned, err := session.Context(ctx).Where(cond).SumInt(&entity.Activity{}, "`rank`")
+	if err != nil {
+		return 0, err
+	}
+	return int(earned), nil
+}
+
+// CheckReachLimitOnDay reports whether the user's active earned rank on the
+// given original day already reaches maxDailyRank.
+func (ur *UserRankRepo) CheckReachLimitOnDay(ctx context.Context, session *xorm.Session,
+	userID string, maxDailyRank int, day time.Time) (reach bool, err error) {
+	earned, err := ur.dailyRankSum(ctx, session, userID, day)
 	if err != nil {
 		return false, err
 	}
-	if int(earned) < maxDailyRank {
+	if earned < maxDailyRank {
 		return false, nil
 	}
-	log.Infof("user %s today has rank %d is reach stand %d", userID, earned, maxDailyRank)
+	log.Infof("user %s on day %s has rank %d is reach stand %d", userID, ledger.DayKeyOf(day), earned, maxDailyRank)
 	return true, nil
+}
+
+// CheckReachLimit reports whether the user has reached the daily rank limit
+// for the current local day.
+func (ur *UserRankRepo) CheckReachLimit(ctx context.Context, session *xorm.Session,
+	userID string, maxDailyRank int) (reach bool, err error) {
+	return ur.CheckReachLimitOnDay(ctx, session, userID, maxDailyRank, time.Now())
 }
 
 // ChangeUserRank change user rank
@@ -171,16 +200,8 @@ func (ur *UserRankRepo) checkUserTodayRank(ctx context.Context,
 		}
 	}
 
-	// get user
-	start, end := now.BeginningOfDay(), now.EndOfDay()
-	session.Where(builder.Eq{"user_id": userID})
-	session.Where(builder.Eq{"cancelled": 0})
-	session.Where(builder.Between{
-		Col:     "updated_at",
-		LessVal: start,
-		MoreVal: end,
-	})
-	earned, err := session.SumInt(&entity.Activity{}, "`rank`")
+	// The quota day is the original event day (activity.created_at).
+	earned, err := ur.dailyRankSum(ctx, session, userID, time.Now())
 	if err != nil {
 		return false, err
 	}
